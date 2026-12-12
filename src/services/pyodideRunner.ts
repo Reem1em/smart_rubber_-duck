@@ -13,21 +13,45 @@ import { isExecutionSuccess, parseSample, sampleMatches } from './execution/comp
 
 export { isPythonLanguage } from './execution/compare';
 
-const PYODIDE_VERSION = '0.26.4';
-const PYODIDE_INDEX_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
+/**
+ * Pyodide is loaded dynamically inside the Web Worker (no `pyodide` dependency in package.json).
+ * Every script URL and `indexURL` is derived from this single version constant so assets never skew.
+ */
+export const PYODIDE_VERSION = '0.27.5';
 
-/** First load downloads ~10 MB (then browser-cached). */
-const LOAD_TIMEOUT_MS = 60000;
+/**
+ * Ordered list of CORS + CORP-enabled Pyodide CDNs.
+ * Note: Cloudflare cdnjs mirrors only a subset of files and returns HTTP 403 for `python_stdlib.zip`,
+ * so fallback uses jsDelivr (Pyodide full dist -> jsDelivr npm) and UNPKG (Cloudflare-backed).
+ */
+export const PYODIDE_CDN_URLS: readonly string[] = [
+  `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`,
+  `https://cdn.jsdelivr.net/npm/pyodide@${PYODIDE_VERSION}/`,
+  `https://unpkg.com/pyodide@${PYODIDE_VERSION}/`,
+];
+
+/** Per-CDN initialization timeout (~10 MB initial download, then browser-cached). */
+export const PER_CDN_LOAD_TIMEOUT_MS = 20000;
 /** Per run; anything longer is treated as an infinite loop. */
 const RUN_TIMEOUT_MS = 5000;
 
 export const PYTHON_RUNTIME_UNAVAILABLE = 'تعذر تشغيل بيئة بايثون في المتصفح. تأكد من اتصالك بالإنترنت وحاول مرة أخرى.';
 
-/** Thrown when Pyodide itself cannot start (offline, CDN blocked); the code was never run. */
+export type PythonRuntimeStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export interface PyodideCdnFailure {
+  indexURL: string;
+  reason: string;
+}
+
+/** Thrown when Pyodide itself cannot start (offline, CDN blocked, WASM disabled); the code was never run. */
 export class PythonRuntimeError extends Error {
-  constructor(message = PYTHON_RUNTIME_UNAVAILABLE) {
+  readonly failures?: PyodideCdnFailure[];
+
+  constructor(message = PYTHON_RUNTIME_UNAVAILABLE, failures?: PyodideCdnFailure[]) {
     super(message);
     this.name = 'PythonRuntimeError';
+    if (failures) this.failures = failures;
   }
 }
 
@@ -102,29 +126,87 @@ def __quackly_run(code, stdin, samples_json):
     return json.dumps({"output": output, "error": error, "checks": checks})
 `;
 
-const WORKER_SOURCE = `
-importScripts(${JSON.stringify(`${PYODIDE_INDEX_URL}pyodide.js`)});
-const ready = loadPyodide({ indexURL: ${JSON.stringify(PYODIDE_INDEX_URL)} }).then((py) => {
+/** Builds the isolated Web Worker script pinned to a single CDN `indexURL`. */
+export function buildWorkerSource(indexURL: string): string {
+  const normalized = indexURL.endsWith('/') ? indexURL : `${indexURL}/`;
+  return `
+const INDEX_URL = ${JSON.stringify(normalized)};
+const FETCH_TIMEOUT_MS = ${PER_CDN_LOAD_TIMEOUT_MS};
+
+async function init() {
+  if (typeof WebAssembly !== 'object') {
+    throw new Error('WebAssembly is not supported in this browser environment');
+  }
+  const scriptUrl = INDEX_URL + 'pyodide.js';
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const fetchTimer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
+  let response;
+  try {
+    response = await fetch(scriptUrl, {
+      mode: 'cors',
+      credentials: 'omit',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    const detail = err && err.name === 'AbortError'
+      ? 'Timed out after ' + FETCH_TIMEOUT_MS + 'ms'
+      : String((err && err.message) || err);
+    throw new Error('Failed to fetch ' + scriptUrl + ' (CORS/network): ' + detail);
+  } finally {
+    if (fetchTimer !== null) clearTimeout(fetchTimer);
+  }
+  if (!response.ok) {
+    throw new Error('HTTP ' + response.status + ' ' + response.statusText + ' fetching ' + scriptUrl);
+  }
+  const scriptText = await response.text();
+  const scriptBlobUrl = URL.createObjectURL(new Blob([scriptText], { type: 'text/javascript' }));
+  try {
+    importScripts(scriptBlobUrl);
+  } catch {
+    importScripts(scriptUrl);
+  } finally {
+    URL.revokeObjectURL(scriptBlobUrl);
+  }
+  if (typeof loadPyodide !== 'function') {
+    throw new Error('loadPyodide is not defined after loading ' + scriptUrl);
+  }
+  const py = await loadPyodide({ indexURL: INDEX_URL });
   py.runPython(${JSON.stringify(PYTHON_HARNESS)});
   return py;
-});
+}
+
+const ready = init();
 ready.then(
-  () => postMessage({ type: 'ready' }),
-  (err) => postMessage({ type: 'init-error', message: String(err && err.message || err) })
+  () => postMessage({ type: 'ready', indexURL: INDEX_URL }),
+  (err) => postMessage({
+    type: 'init-error',
+    indexURL: INDEX_URL,
+    message: String((err && err.message) || err),
+    stack: err && err.stack ? String(err.stack) : undefined,
+  })
 );
+
 onmessage = async (event) => {
   const { id, code, stdin, samples } = event.data;
-  const py = await ready;
   try {
+    const py = await ready;
     const run = py.globals.get('__quackly_run');
     const json = run(code, stdin, JSON.stringify(samples));
     run.destroy();
     postMessage({ type: 'result', id, raw: JSON.parse(json) });
   } catch (err) {
-    postMessage({ type: 'result', id, raw: { output: '', error: String(err && err.message || err), checks: [] } });
+    postMessage({ type: 'result', id, raw: { output: '', error: String((err && err.message) || err), checks: [] } });
   }
 };
 `;
+}
+
+export function getPyodideCdnCandidates(preferred?: string | null): string[] {
+  if (!preferred || !PYODIDE_CDN_URLS.includes(preferred)) {
+    return [...PYODIDE_CDN_URLS];
+  }
+  return [preferred, ...PYODIDE_CDN_URLS.filter((u) => u !== preferred)];
+}
 
 interface RawCheck {
   expression: string;
@@ -142,58 +224,197 @@ interface RawRun {
 }
 
 interface Runtime {
-  worker: Worker;
+  worker: Worker | null;
   ready: Promise<void>;
   pending: Map<number, (raw: RawRun) => void>;
+  cancelled: boolean;
 }
 
 let runtime: Runtime | null = null;
+let preferredCdnUrl: string | null = null;
+let runtimeStatus: PythonRuntimeStatus = 'idle';
+const statusListeners = new Set<(status: PythonRuntimeStatus) => void>();
 let nextRunId = 0;
 /** Serializes runs so a timeout only ever kills the run that caused it. */
 let queue: Promise<unknown> = Promise.resolve();
 
-function stopRuntime(): void {
-  runtime?.worker.terminate();
-  runtime = null;
+function setRuntimeStatus(next: PythonRuntimeStatus): void {
+  if (runtimeStatus === next) return;
+  runtimeStatus = next;
+  for (const listener of statusListeners) {
+    try {
+      listener(next);
+    } catch (err) {
+      console.error('[pyodide] Status listener threw:', err);
+    }
+  }
 }
 
-function startRuntime(): Runtime {
-  if (runtime) return runtime;
+export function getPythonRuntimeStatus(): PythonRuntimeStatus {
+  return runtimeStatus;
+}
 
-  const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: 'text/javascript' }));
-  const worker = new Worker(url);
-  URL.revokeObjectURL(url);
-  const pending = new Map<number, (raw: RawRun) => void>();
+export function subscribePythonRuntimeStatus(listener: (status: PythonRuntimeStatus) => void): () => void {
+  statusListeners.add(listener);
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
 
-  const ready = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new PythonRuntimeError()), LOAD_TIMEOUT_MS);
+function stopRuntime(nextStatus: PythonRuntimeStatus = 'idle'): void {
+  if (runtime) {
+    runtime.cancelled = true;
+    for (const resolve of runtime.pending.values()) {
+      resolve({ output: '', error: 'Python runtime stopped', checks: [] });
+    }
+    runtime.pending.clear();
+    runtime.worker?.terminate();
+    runtime.worker = null;
+    runtime = null;
+  }
+  setRuntimeStatus(nextStatus);
+}
+
+function logCdnFailure(indexURL: string, reason: string, extra?: unknown): void {
+  console.error('[pyodide] Runtime initialization failed:', {
+    indexURL,
+    version: PYODIDE_VERSION,
+    reason,
+    crossOriginIsolated: typeof globalThis !== 'undefined' ? (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated : undefined,
+    sharedArrayBufferAvailable: typeof SharedArrayBuffer !== 'undefined',
+    webAssemblySupported: typeof WebAssembly === 'object',
+    ...(extra !== undefined ? { detail: extra } : {}),
+  });
+}
+
+function tryStartFromCdn(
+  indexURL: string,
+  rt: Runtime,
+  pending: Map<number, (raw: RawRun) => void>
+): Promise<Worker> {
+  return new Promise<Worker>((resolve, reject) => {
+    if (rt.cancelled) {
+      reject(new Error('Initialization cancelled'));
+      return;
+    }
+
+    let worker: Worker;
+    let url: string | null = null;
+    try {
+      url = URL.createObjectURL(new Blob([buildWorkerSource(indexURL)], { type: 'text/javascript' }));
+      worker = new Worker(url);
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : String(err);
+      logCdnFailure(indexURL, `Failed to construct Web Worker: ${reason}`, err);
+      reject(new Error(reason));
+      return;
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
+
+    rt.worker = worker;
+    let settled = false;
+
+    const cleanupFailure = (reason: string, extra?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      logCdnFailure(indexURL, reason, extra);
+      worker.terminate();
+      if (rt.worker === worker) rt.worker = null;
+      reject(new Error(reason));
+    };
+
+    const timer = setTimeout(() => {
+      cleanupFailure(`Timed out after ${PER_CDN_LOAD_TIMEOUT_MS}ms while initializing Pyodide`);
+    }, PER_CDN_LOAD_TIMEOUT_MS);
+
     worker.onmessage = (event: MessageEvent) => {
       const data = event.data;
       if (data?.type === 'ready') {
+        if (settled || rt.cancelled) {
+          clearTimeout(timer);
+          worker.terminate();
+          if (!settled) reject(new Error('Initialization cancelled'));
+          return;
+        }
+        settled = true;
         clearTimeout(timer);
-        resolve();
+        resolve(worker);
       } else if (data?.type === 'init-error') {
-        clearTimeout(timer);
-        console.error('Pyodide failed to load:', data.message);
-        reject(new PythonRuntimeError());
+        cleanupFailure(data.message || 'Worker init-error', data.stack);
       } else if (data?.type === 'result') {
         pending.get(data.id)?.(data.raw as RawRun);
         pending.delete(data.id);
       }
     };
-    worker.onerror = (event) => {
-      clearTimeout(timer);
-      console.error('Pyodide worker error:', event.message);
-      reject(new PythonRuntimeError());
+
+    worker.onerror = (event: ErrorEvent) => {
+      const msg = event?.message || (event?.error instanceof Error ? event.error.message : 'Unknown worker error');
+      if (!settled) {
+        cleanupFailure(`Worker error: ${msg}`, event?.error ?? event);
+        return;
+      }
+      console.error('[pyodide] Worker runtime error after initialization:', msg, event?.error ?? event);
+      for (const [id, resolveRun] of pending.entries()) {
+        resolveRun({ output: '', error: msg, checks: [] });
+        pending.delete(id);
+      }
+      if (runtime === rt) stopRuntime('error');
     };
   });
+}
 
-  const started: Runtime = { worker, ready, pending };
-  // A failed start must not poison later attempts.
-  ready.catch(() => {
-    if (runtime === started) stopRuntime();
-  });
+function startRuntime(): Runtime {
+  if (runtime && !runtime.cancelled) return runtime;
+
+  const pending = new Map<number, (raw: RawRun) => void>();
+  const started: Runtime = {
+    worker: null,
+    ready: Promise.resolve(),
+    pending,
+    cancelled: false,
+  };
   runtime = started;
+  setRuntimeStatus('loading');
+
+  started.ready = (async () => {
+    const candidates = getPyodideCdnCandidates(preferredCdnUrl);
+    const failures: PyodideCdnFailure[] = [];
+
+    for (const indexURL of candidates) {
+      if (started.cancelled) {
+        throw new PythonRuntimeError(PYTHON_RUNTIME_UNAVAILABLE, failures);
+      }
+      try {
+        const worker = await tryStartFromCdn(indexURL, started, pending);
+        if (started.cancelled) {
+          worker.terminate();
+          throw new PythonRuntimeError(PYTHON_RUNTIME_UNAVAILABLE, failures);
+        }
+        started.worker = worker;
+        preferredCdnUrl = indexURL;
+        setRuntimeStatus('ready');
+        return;
+      } catch (err: unknown) {
+        const reason = err instanceof Error ? err.message : String(err);
+        failures.push({ indexURL, reason });
+      }
+    }
+
+    console.error('[pyodide] All Pyodide CDNs failed to initialize:', {
+      version: PYODIDE_VERSION,
+      failures,
+    });
+    if (runtime === started) {
+      started.worker?.terminate();
+      started.worker = null;
+      runtime = null;
+      setRuntimeStatus('error');
+    }
+    throw new PythonRuntimeError(PYTHON_RUNTIME_UNAVAILABLE, failures);
+  })();
+
   return started;
 }
 
@@ -202,18 +423,21 @@ function runRaw(code: string, stdin: string, samples: Array<{ expression: string
   const job = queue.then(async (): Promise<RawRun> => {
     const rt = startRuntime();
     await rt.ready;
+    if (!rt.worker || rt.cancelled) {
+      throw new PythonRuntimeError();
+    }
     const id = nextRunId++;
     return new Promise<RawRun>((resolve) => {
       const timer = setTimeout(() => {
         rt.pending.delete(id);
-        stopRuntime(); // the only way to stop a runaway loop
+        stopRuntime('idle'); // the only way to stop a runaway loop
         resolve({ output: '', error: null, checks: [], timedOut: true });
       }, RUN_TIMEOUT_MS);
       rt.pending.set(id, (raw) => {
         clearTimeout(timer);
         resolve(raw);
       });
-      rt.worker.postMessage({ id, code, stdin, samples });
+      rt.worker!.postMessage({ id, code, stdin, samples });
     });
   });
   queue = job.catch(() => undefined);
@@ -225,6 +449,13 @@ const timeoutMessage = `Timeout: execution exceeded ${RUN_TIMEOUT_MS / 1000}s (p
 /** Loads the runtime ahead of time (e.g. when the Code Lab opens) so the first check is fast. */
 export function preloadPython(): void {
   startRuntime().ready.catch(() => undefined);
+}
+
+/** Tears down any failed/stale runtime and retries initialization across all CDNs. */
+export async function retryPythonRuntime(): Promise<void> {
+  preferredCdnUrl = null;
+  stopRuntime('idle');
+  await startRuntime().ready;
 }
 
 /** Runs `code` once; `inputs` are fed line by line to input(). */
@@ -270,4 +501,12 @@ export async function runTestCases(code: string, testCases: CustomLabTestCase[])
     );
   }
   return runs;
+}
+
+/** Test-only reset hook to ensure clean module state between unit tests. */
+export function __resetPythonRuntimeForTests(): void {
+  preferredCdnUrl = null;
+  stopRuntime('idle');
+  nextRunId = 0;
+  queue = Promise.resolve();
 }

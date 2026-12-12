@@ -5,7 +5,18 @@ import { generateDevChallenge, evaluateDevSubmission, evaluateCustomLab } from '
 import { isRateLimitError } from '../utils/rateLimit';
 import { useMicrophone } from '../hooks/useMicrophone';
 import { courseScopeOf } from '../services/courseScope';
-import { isPythonLanguage, preloadPython, runSubmission, runTestCases } from '../services/pyodideRunner';
+import {
+  getPythonRuntimeStatus,
+  isPythonLanguage,
+  preloadPython,
+  PYTHON_RUNTIME_UNAVAILABLE,
+  PythonRuntimeError,
+  type PythonRuntimeStatus,
+  retryPythonRuntime,
+  runSubmission,
+  runTestCases,
+  subscribePythonRuntimeStatus,
+} from '../services/pyodideRunner';
 import {
   CodeExecutionReport,
   CustomLabEvaluation,
@@ -40,6 +51,7 @@ import {
   Plus,
   Trash2,
   FlaskConical,
+  RotateCcw,
 } from 'lucide-react';
 
 const LANGUAGES = [
@@ -106,10 +118,14 @@ export const CodeLabPanel: React.FC = () => {
   const [isEvaluating, setIsEvaluating] = useState(false);
   /** True while the code itself is running, before the duck reviews it. */
   const [isRunningCode, setIsRunningCode] = useState(false);
+  const [pythonStatus, setPythonStatus] = useState<PythonRuntimeStatus>(() => getPythonRuntimeStatus());
+  const [isRetryingPython, setIsRetryingPython] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const { isListening, transcript, startListening, stopListening, hasSupport } = useMicrophone();
+
+  React.useEffect(() => subscribePythonRuntimeStatus(setPythonStatus), []);
 
   // Voice dictation feeds the spoken-explanation field (Protégé Effect).
   React.useEffect(() => {
@@ -120,7 +136,24 @@ export const CodeLabPanel: React.FC = () => {
   const pythonSelected = isPythonLanguage(mode === 'customLab' ? customLanguage : language);
   React.useEffect(() => {
     if (pythonSelected) preloadPython();
-  }, [pythonSelected]);
+    else if (error === PYTHON_RUNTIME_UNAVAILABLE) setError(null);
+  }, [pythonSelected, error]);
+
+  const handleRetryPython = async () => {
+    if (isRetryingPython || pythonStatus === 'loading') return;
+    setIsRetryingPython(true);
+    if (error === PYTHON_RUNTIME_UNAVAILABLE) setError(null);
+    try {
+      await retryPythonRuntime();
+      setError(null);
+    } catch (err: unknown) {
+      const runtimeErr = err instanceof PythonRuntimeError ? err : null;
+      console.error('Failed to re-initialize Python runtime:', err, runtimeErr?.failures);
+      setError(err instanceof Error ? err.message : PYTHON_RUNTIME_UNAVAILABLE);
+    } finally {
+      setIsRetryingPython(false);
+    }
+  };
 
   // A challenge generated for one course must never be graded under another: purge on course switch.
   const activeCourseId = activeCourse?.id ?? null;
@@ -215,7 +248,7 @@ export const CodeLabPanel: React.FC = () => {
       setEvaluation(res);
       setDuckState(res.score !== null && res.score >= 80 ? 'proud' : 'encouraging');
     } catch (err: any) {
-      console.error('Error evaluating submission:', err);
+      console.error('Error evaluating submission:', err, (err as PythonRuntimeError | undefined)?.failures);
       if (isRateLimitError(err)) showRateLimitModal();
       else setError(err?.message || 'تعذر تقييم الحل. حاول مرة أخرى.');
       setDuckState('idle');
@@ -289,7 +322,7 @@ export const CodeLabPanel: React.FC = () => {
       setCustomEvaluation(res);
       setDuckState(res.allPassed ? 'proud' : 'encouraging');
     } catch (err: any) {
-      console.error('Error evaluating custom lab:', err);
+      console.error('Error evaluating custom lab:', err, (err as PythonRuntimeError | undefined)?.failures);
       if (isRateLimitError(err)) showRateLimitModal();
       else setError(err?.message || 'تعذر تقييم الحل. حاول مرة أخرى.');
       setDuckState('idle');
@@ -441,12 +474,35 @@ export const CodeLabPanel: React.FC = () => {
         )}
       </div>
 
-      {error && (
-        <div className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 rounded-xl flex items-center gap-2 text-sm font-medium">
-          <AlertTriangle className="w-5 h-5 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
+      {(() => {
+        const isPythonRuntimeFailure = pythonSelected && pythonStatus === 'error';
+        const displayedError = error ?? (isPythonRuntimeFailure ? PYTHON_RUNTIME_UNAVAILABLE : null);
+        if (!displayedError) return null;
+        const showRetry = displayedError === PYTHON_RUNTIME_UNAVAILABLE || isPythonRuntimeFailure;
+        const retrying = isRetryingPython || pythonStatus === 'loading';
+        return (
+          <div
+            role="alert"
+            className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 rounded-xl flex flex-wrap items-center justify-between gap-3 text-sm font-medium"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <span>{displayedError}</span>
+            </div>
+            {showRetry && (
+              <button
+                type="button"
+                onClick={handleRetryPython}
+                disabled={retrying}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shrink-0"
+              >
+                {retrying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                <span>{retrying ? 'جاري إعادة التشغيل...' : 'إعادة المحاولة'}</span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Duck companion */}
       <div className="flex justify-center">
