@@ -131,41 +131,16 @@ export function buildWorkerSource(indexURL: string): string {
   const normalized = indexURL.endsWith('/') ? indexURL : `${indexURL}/`;
   return `
 const INDEX_URL = ${JSON.stringify(normalized)};
-const FETCH_TIMEOUT_MS = ${PER_CDN_LOAD_TIMEOUT_MS};
 
 async function init() {
   if (typeof WebAssembly !== 'object') {
     throw new Error('WebAssembly is not supported in this browser environment');
   }
   const scriptUrl = INDEX_URL + 'pyodide.js';
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const fetchTimer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
-  let response;
   try {
-    response = await fetch(scriptUrl, {
-      mode: 'cors',
-      credentials: 'omit',
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-  } catch (err) {
-    const detail = err && err.name === 'AbortError'
-      ? 'Timed out after ' + FETCH_TIMEOUT_MS + 'ms'
-      : String((err && err.message) || err);
-    throw new Error('Failed to fetch ' + scriptUrl + ' (CORS/network): ' + detail);
-  } finally {
-    if (fetchTimer !== null) clearTimeout(fetchTimer);
-  }
-  if (!response.ok) {
-    throw new Error('HTTP ' + response.status + ' ' + response.statusText + ' fetching ' + scriptUrl);
-  }
-  const scriptText = await response.text();
-  const scriptBlobUrl = URL.createObjectURL(new Blob([scriptText], { type: 'text/javascript' }));
-  try {
-    importScripts(scriptBlobUrl);
-  } catch {
     importScripts(scriptUrl);
-  } finally {
-    URL.revokeObjectURL(scriptBlobUrl);
+  } catch (err) {
+    throw new Error('importScripts failed for ' + scriptUrl + ': ' + String((err && err.message) || err));
   }
   if (typeof loadPyodide !== 'function') {
     throw new Error('loadPyodide is not defined after loading ' + scriptUrl);
@@ -276,15 +251,24 @@ function stopRuntime(nextStatus: PythonRuntimeStatus = 'idle'): void {
 }
 
 function logCdnFailure(indexURL: string, reason: string, extra?: unknown): void {
-  console.error('[pyodide] Runtime initialization failed:', {
+  const payload = {
     indexURL,
     version: PYODIDE_VERSION,
     reason,
-    crossOriginIsolated: typeof globalThis !== 'undefined' ? (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated : undefined,
+    crossOriginIsolated:
+      typeof globalThis !== 'undefined' ? (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated : undefined,
     sharedArrayBufferAvailable: typeof SharedArrayBuffer !== 'undefined',
     webAssemblySupported: typeof WebAssembly === 'object',
-    ...(extra !== undefined ? { detail: extra } : {}),
-  });
+    ...(extra !== undefined
+      ? {
+          detail:
+            extra instanceof Error
+              ? { name: extra.name, message: extra.message, stack: extra.stack }
+              : String(extra),
+        }
+      : {}),
+  };
+  console.error(`[pyodide] Runtime initialization failed (indexURL=${indexURL}, reason=${reason}): ${JSON.stringify(payload)}`);
 }
 
 function tryStartFromCdn(
@@ -402,10 +386,13 @@ function startRuntime(): Runtime {
       }
     }
 
-    console.error('[pyodide] All Pyodide CDNs failed to initialize:', {
-      version: PYODIDE_VERSION,
-      failures,
-    });
+    const failureSummary = failures.map((f) => `${f.indexURL} => ${f.reason}`).join('; ');
+    console.error(
+      `[pyodide] All Pyodide CDNs failed to initialize (version=${PYODIDE_VERSION}): ${failureSummary} | details=${JSON.stringify({
+        version: PYODIDE_VERSION,
+        failures,
+      })}`
+    );
     if (runtime === started) {
       started.worker?.terminate();
       started.worker = null;

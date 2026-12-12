@@ -148,7 +148,11 @@ export const CodeLabPanel: React.FC = () => {
       setError(null);
     } catch (err: unknown) {
       const runtimeErr = err instanceof PythonRuntimeError ? err : null;
-      console.error('Failed to re-initialize Python runtime:', err, runtimeErr?.failures);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `Failed to re-initialize Python runtime: ${msg}`,
+        runtimeErr?.failures ? JSON.stringify(runtimeErr.failures) : ''
+      );
       setError(err instanceof Error ? err.message : PYTHON_RUNTIME_UNAVAILABLE);
     } finally {
       setIsRetryingPython(false);
@@ -248,7 +252,8 @@ export const CodeLabPanel: React.FC = () => {
       setEvaluation(res);
       setDuckState(res.score !== null && res.score >= 80 ? 'proud' : 'encouraging');
     } catch (err: any) {
-      console.error('Error evaluating submission:', err, (err as PythonRuntimeError | undefined)?.failures);
+      const failures = (err as PythonRuntimeError | undefined)?.failures;
+      console.error('Error evaluating submission:', err?.message || err, failures ? JSON.stringify(failures) : '');
       if (isRateLimitError(err)) showRateLimitModal();
       else setError(err?.message || 'تعذر تقييم الحل. حاول مرة أخرى.');
       setDuckState('idle');
@@ -322,7 +327,8 @@ export const CodeLabPanel: React.FC = () => {
       setCustomEvaluation(res);
       setDuckState(res.allPassed ? 'proud' : 'encouraging');
     } catch (err: any) {
-      console.error('Error evaluating custom lab:', err, (err as PythonRuntimeError | undefined)?.failures);
+      const failures = (err as PythonRuntimeError | undefined)?.failures;
+      console.error('Error evaluating custom lab:', err?.message || err, failures ? JSON.stringify(failures) : '');
       if (isRateLimitError(err)) showRateLimitModal();
       else setError(err?.message || 'تعذر تقييم الحل. حاول مرة أخرى.');
       setDuckState('idle');
