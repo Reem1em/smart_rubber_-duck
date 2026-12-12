@@ -1,17 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import vm from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   __resetPythonRuntimeForTests,
-  buildWorkerSource,
   executePython,
   getPyodideCdnCandidates,
   getPythonRuntimeStatus,
   PER_CDN_LOAD_TIMEOUT_MS,
   PYODIDE_CDN_URLS,
   PYODIDE_VERSION,
+  PYTHON_HARNESS,
   PYTHON_RUNTIME_UNAVAILABLE,
   PythonRuntimeError,
   type PythonRuntimeStatus,
@@ -20,17 +21,17 @@ import {
 } from './pyodideRunner';
 
 interface FakeWorkerRecord {
+  workerUrl: string;
   indexURL: string;
-  scriptSource: string;
   terminated: boolean;
   onmessage: ((event: MessageEvent) => void) | null;
   onerror: ((event: ErrorEvent) => void) | null;
-  postMessage: (msg: { id: number; code: string; stdin: string; samples: unknown[] }) => void;
+  postMessage: (msg: unknown) => void;
   terminate: () => void;
 }
 
-describe('pyodideRunner configuration & version consistency', () => {
-  it('keeps package.json and CDN indexURLs aligned on PYODIDE_VERSION', () => {
+describe('pyodideRunner configuration & real Vite worker architecture', () => {
+  it('keeps package.json aligned and includes 0.27.5 CDNs plus 0.26.4 safety-net fallback', () => {
     const pkgPath = path.resolve(process.cwd(), 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
       dependencies?: Record<string, string>;
@@ -41,70 +42,118 @@ describe('pyodideRunner configuration & version consistency', () => {
       expect(declaredPyodide.replace(/^[\^~]/, '')).toBe(PYODIDE_VERSION);
     }
 
-    expect(PYODIDE_CDN_URLS.length).toBeGreaterThanOrEqual(2);
+    expect(PYODIDE_CDN_URLS.length).toBeGreaterThanOrEqual(4);
+    expect(PYODIDE_CDN_URLS.slice(0, 3).every((u) => u.includes(PYODIDE_VERSION))).toBe(true);
+    expect(PYODIDE_CDN_URLS[PYODIDE_CDN_URLS.length - 1]).toBe('https://cdn.jsdelivr.net/pyodide/v0.26.4/full/');
     for (const url of PYODIDE_CDN_URLS) {
       expect(url.startsWith('https://')).toBe(true);
       expect(url.endsWith('/')).toBe(true);
-      expect(url).toContain(PYODIDE_VERSION);
       // cdnjs returns 403 for python_stdlib.zip; ensure it is not in the fallback list.
       expect(url).not.toContain('cdnjs.cloudflare.com');
     }
   });
 
-  it('builds worker source using direct importScripts(indexURL + pyodide.js) and explicit trailing-slash indexURL', async () => {
-    const baseWithoutSlash = PYODIDE_CDN_URLS[0].replace(/\/$/, '');
-    const expectedBase = `${baseWithoutSlash}/`;
-    const src = buildWorkerSource(baseWithoutSlash);
+  it('uses a real Vite Web Worker module URL instead of blob: URL.createObjectURL', () => {
+    const runnerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/pyodideRunner.ts'), 'utf8');
+    expect(runnerSrc).toContain("new URL('./pyodide.worker.ts', import.meta.url)");
+    expect(runnerSrc).not.toContain('createObjectURL');
+    expect(runnerSrc).not.toContain('new Blob(');
+  });
 
-    expect(src).toContain(`const INDEX_URL = ${JSON.stringify(expectedBase)}`);
-    expect(src).toContain("const scriptUrl = INDEX_URL + 'pyodide.js'");
-    expect(src).toContain('importScripts(scriptUrl);');
-    expect(src).toContain('loadPyodide({ indexURL: INDEX_URL })');
-    const jsLoaderPart = src.split('py.runPython')[0];
-    expect(jsLoaderPart).not.toContain('eval(');
-    expect(jsLoaderPart).not.toContain('new Function');
-    expect(jsLoaderPart).not.toContain('createObjectURL');
+  it('loads pyodide.js via importScripts and invokes loadPyodide with explicit indexURL and stdLibURL', async () => {
+    const workerTs = fs.readFileSync(path.resolve(process.cwd(), 'src/services/pyodide.worker.ts'), 'utf8');
+    const compiled = ts.transpileModule(workerTs, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
 
-    // Execute the generated worker source inside a sandboxed VM to verify exact runtime calls.
+    // Classic worker compatibility: must not contain ESM import/export statements.
+    expect(compiled).not.toMatch(/^\s*(import|export)\s/m);
+
+    const base = PYODIDE_CDN_URLS[0];
+    const runPythonMock = vi.fn();
+    const destroyMock = vi.fn();
+    const quacklyRunMock = vi.fn(() => JSON.stringify({ output: 'ok\n', error: null, checks: [] }));
+    const loadPyodideMock = vi.fn(async (_opts: { indexURL: string; stdLibURL?: string }) => ({
+      runPython: runPythonMock,
+      globals: {
+        get: vi.fn((name: string) => {
+          expect(name).toBe('__quackly_run');
+          return Object.assign(quacklyRunMock, { destroy: destroyMock });
+        }),
+      },
+    }));
     const importScriptsMock = vi.fn((url: string) => {
-      if (url === `${expectedBase}pyodide.js`) {
+      if (url === `${base}pyodide.js`) {
         (context as { loadPyodide?: unknown }).loadPyodide = loadPyodideMock;
       }
     });
-    const runPythonMock = vi.fn();
-    const loadPyodideMock = vi.fn(async (_opts: { indexURL: string }) => ({
-      runPython: runPythonMock,
-      globals: { get: vi.fn() },
-    }));
     const postMessageMock = vi.fn();
+    const selfObj: { onmessage: ((ev: MessageEvent) => Promise<void>) | null; postMessage: typeof postMessageMock } = {
+      onmessage: null,
+      postMessage: postMessageMock,
+    };
     const context: Record<string, unknown> = {
+      self: selfObj,
+      globalThis: undefined,
       WebAssembly: {},
       importScripts: importScriptsMock,
-      postMessage: postMessageMock,
-      onmessage: null,
     };
-    vm.runInNewContext(src, context);
+    context.globalThis = context;
+
+    vm.runInNewContext(compiled, context);
+    expect(typeof selfObj.onmessage).toBe('function');
+
+    await selfObj.onmessage!({
+      data: { type: 'init', indexURL: base.replace(/\/$/, ''), harness: PYTHON_HARNESS },
+    } as MessageEvent);
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(importScriptsMock).toHaveBeenCalledWith(`${expectedBase}pyodide.js`);
-    expect(loadPyodideMock).toHaveBeenCalledWith({ indexURL: expectedBase });
-    expect(runPythonMock).toHaveBeenCalledTimes(1);
-    expect(postMessageMock).toHaveBeenCalledWith({ type: 'ready', indexURL: expectedBase });
+    expect(importScriptsMock).toHaveBeenCalledWith(`${base}pyodide.js`);
+    expect(loadPyodideMock).toHaveBeenCalledWith({
+      indexURL: base,
+      stdLibURL: `${base}python_stdlib.zip`,
+    });
+    expect(runPythonMock).toHaveBeenCalledWith(PYTHON_HARNESS);
+    expect(postMessageMock).toHaveBeenCalledWith({ type: 'ready', indexURL: base });
+
+    await selfObj.onmessage!({
+      data: { type: 'run', id: 7, code: 'print("ok")', stdin: '', samples: [] },
+    } as MessageEvent);
+    expect(quacklyRunMock).toHaveBeenCalledWith('print("ok")', '', '[]');
+    expect(destroyMock).toHaveBeenCalledTimes(1);
+    expect(postMessageMock).toHaveBeenCalledWith({
+      type: 'result',
+      id: 7,
+      raw: { output: 'ok\n', error: null, checks: [] },
+    });
   });
 
-  it('catches importScripts failure inside the worker and emits init-error for fallback', async () => {
+  it('catches importScripts failure inside pyodide.worker.ts and emits init-error for fallback', async () => {
+    const workerTs = fs.readFileSync(path.resolve(process.cwd(), 'src/services/pyodide.worker.ts'), 'utf8');
+    const compiled = ts.transpileModule(workerTs, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+
     const base = PYODIDE_CDN_URLS[0];
-    const src = buildWorkerSource(base);
     const postMessageMock = vi.fn();
+    const selfObj: { onmessage: ((ev: MessageEvent) => Promise<void>) | null; postMessage: typeof postMessageMock } = {
+      onmessage: null,
+      postMessage: postMessageMock,
+    };
     const context: Record<string, unknown> = {
+      self: selfObj,
+      globalThis: undefined,
       WebAssembly: {},
       importScripts: vi.fn(() => {
         throw new Error('NetworkError: failed to load pyodide.js');
       }),
-      postMessage: postMessageMock,
-      onmessage: null,
     };
-    vm.runInNewContext(src, context);
+    context.globalThis = context;
+
+    vm.runInNewContext(compiled, context);
+    await selfObj.onmessage!({
+      data: { type: 'init', indexURL: base, harness: PYTHON_HARNESS },
+    } as MessageEvent);
     await new Promise((r) => setTimeout(r, 0));
 
     expect(postMessageMock).toHaveBeenCalledWith(
@@ -117,56 +166,52 @@ describe('pyodideRunner configuration & version consistency', () => {
   });
 
   it('orders preferred working CDN first when supplied', () => {
-    const third = PYODIDE_CDN_URLS[2];
-    const ordered = getPyodideCdnCandidates(third);
-    expect(ordered[0]).toBe(third);
+    const fourth = PYODIDE_CDN_URLS[3];
+    const ordered = getPyodideCdnCandidates(fourth);
+    expect(ordered[0]).toBe(fourth);
     expect(ordered).toHaveLength(PYODIDE_CDN_URLS.length);
   });
 });
 
 describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry', () => {
-  let blobSources: string[] = [];
   let createdWorkers: FakeWorkerRecord[] = [];
-  let workerBehavior: (record: FakeWorkerRecord, attemptIndex: number) => void;
+  let workerBehavior: (record: FakeWorkerRecord, attemptIndex: number, initMsg: { indexURL: string }) => void;
   let errorSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     vi.useFakeTimers();
     __resetPythonRuntimeForTests();
-    blobSources = [];
     createdWorkers = [];
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
-    let blobCounter = 0;
-    class FakeBlob {
-      constructor(parts: BlobPart[]) {
-        blobSources.push(parts.map(String).join(''));
-      }
-    }
-
     class FakeWorker {
       record: FakeWorkerRecord;
-      constructor(_url: string) {
+      constructor(url: URL | string) {
         const idx = createdWorkers.length;
-        const scriptSource = blobSources[blobSources.length - 1] ?? '';
-        const match = scriptSource.match(/const INDEX_URL = ("[^"]+")/);
-        const indexURL = match ? (JSON.parse(match[1]) as string) : '';
         const record: FakeWorkerRecord = {
-          indexURL,
-          scriptSource,
+          workerUrl: String(url),
+          indexURL: '',
           terminated: false,
           onmessage: null,
           onerror: null,
-          postMessage: (msg) => {
-            queueMicrotask(() => {
-              record.onmessage?.({
-                data: {
-                  type: 'result',
-                  id: msg.id,
-                  raw: { output: '42\n', error: null, checks: [] },
-                },
-              } as MessageEvent);
-            });
+          postMessage: (rawMsg: unknown) => {
+            const msg = rawMsg as { type?: string; indexURL?: string; id?: number };
+            if (msg?.type === 'init') {
+              record.indexURL = msg.indexURL ?? '';
+              workerBehavior?.(record, idx, { indexURL: record.indexURL });
+              return;
+            }
+            if (msg?.type === 'run') {
+              queueMicrotask(() => {
+                record.onmessage?.({
+                  data: {
+                    type: 'result',
+                    id: msg.id,
+                    raw: { output: '42\n', error: null, checks: [] },
+                  },
+                } as MessageEvent);
+              });
+            }
           },
           terminate: () => {
             record.terminated = true;
@@ -174,7 +219,6 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
         };
         this.record = record;
         createdWorkers.push(record);
-        workerBehavior?.(record, idx);
       }
       set onmessage(fn: ((event: MessageEvent) => void) | null) {
         this.record.onmessage = fn;
@@ -188,7 +232,7 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
       get onerror() {
         return this.record.onerror;
       }
-      postMessage(msg: { id: number; code: string; stdin: string; samples: unknown[] }) {
+      postMessage(msg: unknown) {
         this.record.postMessage(msg);
       }
       terminate() {
@@ -196,12 +240,7 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
       }
     }
 
-    vi.stubGlobal('Blob', FakeBlob);
     vi.stubGlobal('Worker', FakeWorker);
-    vi.stubGlobal('URL', {
-      createObjectURL: () => `blob:fake-${++blobCounter}`,
-      revokeObjectURL: vi.fn(),
-    });
   });
 
   afterEach(() => {
@@ -211,12 +250,12 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
     errorSpy.mockRestore();
   });
 
-  it('falls back automatically to secondary CDN when primary CDN fails and logs expanded error string', async () => {
+  it('falls back automatically through all CDNs up to 0.26.4 safety net and logs expanded error string', async () => {
     workerBehavior = (record, attemptIndex) => {
       queueMicrotask(() => {
-        if (attemptIndex === 0) {
+        if (attemptIndex < 3) {
           record.onmessage?.({
-            data: { type: 'init-error', message: `importScripts failed for ${PYODIDE_CDN_URLS[0]}pyodide.js` },
+            data: { type: 'init-error', message: `importScripts failed for ${record.indexURL}pyodide.js` },
           } as MessageEvent);
         } else {
           record.onmessage?.({ data: { type: 'ready' } } as MessageEvent);
@@ -226,10 +265,10 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
 
     const result = await executePython('print(42)');
     expect(result).toEqual({ success: true, output: '42\n' });
-    expect(createdWorkers).toHaveLength(2);
-    expect(createdWorkers[0].indexURL).toBe(PYODIDE_CDN_URLS[0]);
+    expect(createdWorkers).toHaveLength(4);
+    expect(createdWorkers[0].workerUrl).not.toContain('blob:');
     expect(createdWorkers[0].terminated).toBe(true);
-    expect(createdWorkers[1].indexURL).toBe(PYODIDE_CDN_URLS[1]);
+    expect(createdWorkers[3].indexURL).toBe('https://cdn.jsdelivr.net/pyodide/v0.26.4/full/');
     expect(getPythonRuntimeStatus()).toBe('ready');
 
     const logged = errorSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
@@ -242,13 +281,13 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
     const statuses: PythonRuntimeStatus[] = [];
     const unsubscribe = subscribePythonRuntimeStatus((s) => statuses.push(s));
 
-    // CDN 0 hangs (timeout), CDN 1 emits worker.onerror, CDN 2 emits init-error.
+    // CDN 0 hangs (timeout), CDN 1 emits worker.onerror, CDNs 2 & 3 emit init-error.
     workerBehavior = (record, attemptIndex) => {
       if (attemptIndex === 1) {
         queueMicrotask(() => {
           record.onerror?.({ message: 'CORS blocked' } as ErrorEvent);
         });
-      } else if (attemptIndex === 2) {
+      } else if (attemptIndex >= 2) {
         queueMicrotask(() => {
           record.onmessage?.({
             data: { type: 'init-error', message: 'Network error' },
@@ -274,9 +313,9 @@ describe('pyodideRunner CDN fallback, expanded error logging, timeout, and retry
 
     const logged = errorSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
     expect(logged).toContain('[pyodide] All Pyodide CDNs failed to initialize');
-    expect(logged).toContain(PYODIDE_CDN_URLS[0]);
-    expect(logged).toContain(PYODIDE_CDN_URLS[1]);
-    expect(logged).toContain(PYODIDE_CDN_URLS[2]);
+    for (const url of PYODIDE_CDN_URLS) {
+      expect(logged).toContain(url);
+    }
   });
 
   it('re-initializes cleanly on retryPythonRuntime without page reload', async () => {

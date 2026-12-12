@@ -4,8 +4,9 @@
  * The grader no longer "imagines" whether code works: it is run here and the real output,
  * exception and sample results are sent to the server as facts.
  *
- * Pyodide lives in a dedicated Web Worker so student code never touches the page (no DOM,
- * no app state, no auth tokens) and an infinite loop can be killed by terminating the worker.
+ * Pyodide lives in a dedicated Vite Web Worker (`./pyodide.worker.ts`) on the real site
+ * origin (never `blob:`) so student code never touches the page (no DOM, no app state, no
+ * auth tokens) and an infinite loop can be killed by terminating the worker.
  * Runs are serialized; a timed-out run tears the worker down and the next run starts fresh.
  */
 import type { CodeExecutionReport, CustomLabTestCase, CustomLabTestRun, PythonRunResult, SampleCheck } from '../types';
@@ -15,19 +16,20 @@ export { isPythonLanguage } from './execution/compare';
 
 /**
  * Pyodide is loaded dynamically inside the Web Worker (no `pyodide` dependency in package.json).
- * Every script URL and `indexURL` is derived from this single version constant so assets never skew.
+ * Every script URL, `indexURL`, and `stdLibURL` is derived from the active CDN base URL.
  */
 export const PYODIDE_VERSION = '0.27.5';
 
 /**
- * Ordered list of CORS + CORP-enabled Pyodide CDNs.
+ * Ordered list of CORS + CORP-enabled Pyodide CDNs, including a 0.26.4 fallback safety net.
  * Note: Cloudflare cdnjs mirrors only a subset of files and returns HTTP 403 for `python_stdlib.zip`,
- * so fallback uses jsDelivr (Pyodide full dist -> jsDelivr npm) and UNPKG (Cloudflare-backed).
+ * so fallback uses jsDelivr (0.27.5 full -> 0.27.5 npm), UNPKG (0.27.5), and jsDelivr (0.26.4 full).
  */
 export const PYODIDE_CDN_URLS: readonly string[] = [
   `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`,
   `https://cdn.jsdelivr.net/npm/pyodide@${PYODIDE_VERSION}/`,
   `https://unpkg.com/pyodide@${PYODIDE_VERSION}/`,
+  'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/',
 ];
 
 /** Per-CDN initialization timeout (~10 MB initial download, then browser-cached). */
@@ -61,7 +63,7 @@ export class PythonRuntimeError extends Error {
  * that contain a function call against the program's namespace. Sample-side prints are discarded so they don't pollute
  * the program output.
  */
-const PYTHON_HARNESS = String.raw`
+export const PYTHON_HARNESS = String.raw`
 import ast, builtins, io, json, sys, traceback
 
 _MAX_OUT = 10000
@@ -125,56 +127,6 @@ def __quackly_run(code, stdin, samples_json):
         output = output[:_MAX_OUT] + "\n...(truncated)"
     return json.dumps({"output": output, "error": error, "checks": checks})
 `;
-
-/** Builds the isolated Web Worker script pinned to a single CDN `indexURL`. */
-export function buildWorkerSource(indexURL: string): string {
-  const normalized = indexURL.endsWith('/') ? indexURL : `${indexURL}/`;
-  return `
-const INDEX_URL = ${JSON.stringify(normalized)};
-
-async function init() {
-  if (typeof WebAssembly !== 'object') {
-    throw new Error('WebAssembly is not supported in this browser environment');
-  }
-  const scriptUrl = INDEX_URL + 'pyodide.js';
-  try {
-    importScripts(scriptUrl);
-  } catch (err) {
-    throw new Error('importScripts failed for ' + scriptUrl + ': ' + String((err && err.message) || err));
-  }
-  if (typeof loadPyodide !== 'function') {
-    throw new Error('loadPyodide is not defined after loading ' + scriptUrl);
-  }
-  const py = await loadPyodide({ indexURL: INDEX_URL });
-  py.runPython(${JSON.stringify(PYTHON_HARNESS)});
-  return py;
-}
-
-const ready = init();
-ready.then(
-  () => postMessage({ type: 'ready', indexURL: INDEX_URL }),
-  (err) => postMessage({
-    type: 'init-error',
-    indexURL: INDEX_URL,
-    message: String((err && err.message) || err),
-    stack: err && err.stack ? String(err.stack) : undefined,
-  })
-);
-
-onmessage = async (event) => {
-  const { id, code, stdin, samples } = event.data;
-  try {
-    const py = await ready;
-    const run = py.globals.get('__quackly_run');
-    const json = run(code, stdin, JSON.stringify(samples));
-    run.destroy();
-    postMessage({ type: 'result', id, raw: JSON.parse(json) });
-  } catch (err) {
-    postMessage({ type: 'result', id, raw: { output: '', error: String((err && err.message) || err), checks: [] } });
-  }
-};
-`;
-}
 
 export function getPyodideCdnCandidates(preferred?: string | null): string[] {
   if (!preferred || !PYODIDE_CDN_URLS.includes(preferred)) {
@@ -271,6 +223,10 @@ function logCdnFailure(indexURL: string, reason: string, extra?: unknown): void 
   console.error(`[pyodide] Runtime initialization failed (indexURL=${indexURL}, reason=${reason}): ${JSON.stringify(payload)}`);
 }
 
+function createWorkerInstance(): Worker {
+  return new Worker(new URL('./pyodide.worker.ts', import.meta.url));
+}
+
 function tryStartFromCdn(
   indexURL: string,
   rt: Runtime,
@@ -282,18 +238,15 @@ function tryStartFromCdn(
       return;
     }
 
+    const normalized = indexURL.endsWith('/') ? indexURL : `${indexURL}/`;
     let worker: Worker;
-    let url: string | null = null;
     try {
-      url = URL.createObjectURL(new Blob([buildWorkerSource(indexURL)], { type: 'text/javascript' }));
-      worker = new Worker(url);
+      worker = createWorkerInstance();
     } catch (err: unknown) {
       const reason = err instanceof Error ? err.message : String(err);
-      logCdnFailure(indexURL, `Failed to construct Web Worker: ${reason}`, err);
+      logCdnFailure(normalized, `Failed to construct Web Worker: ${reason}`, err);
       reject(new Error(reason));
       return;
-    } finally {
-      if (url) URL.revokeObjectURL(url);
     }
 
     rt.worker = worker;
@@ -303,7 +256,7 @@ function tryStartFromCdn(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      logCdnFailure(indexURL, reason, extra);
+      logCdnFailure(normalized, reason, extra);
       worker.terminate();
       if (rt.worker === worker) rt.worker = null;
       reject(new Error(reason));
@@ -339,13 +292,15 @@ function tryStartFromCdn(
         cleanupFailure(`Worker error: ${msg}`, event?.error ?? event);
         return;
       }
-      console.error('[pyodide] Worker runtime error after initialization:', msg, event?.error ?? event);
+      console.error(`[pyodide] Worker runtime error after initialization: ${msg}`, event?.error ?? event);
       for (const [id, resolveRun] of pending.entries()) {
         resolveRun({ output: '', error: msg, checks: [] });
         pending.delete(id);
       }
       if (runtime === rt) stopRuntime('error');
     };
+
+    worker.postMessage({ type: 'init', indexURL: normalized, harness: PYTHON_HARNESS });
   });
 }
 
@@ -424,7 +379,7 @@ function runRaw(code: string, stdin: string, samples: Array<{ expression: string
         clearTimeout(timer);
         resolve(raw);
       });
-      rt.worker!.postMessage({ id, code, stdin, samples });
+      rt.worker!.postMessage({ type: 'run', id, code, stdin, samples });
     });
   });
   queue = job.catch(() => undefined);

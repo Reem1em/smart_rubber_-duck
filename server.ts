@@ -24,12 +24,11 @@ async function startServer() {
 
   const app = express();
 
-  // Keep Google OAuth popups working while hardening browsing-context isolation.
-  // Pyodide runs in a single-threaded Web Worker without SharedArrayBuffer, so COEP require-corp
-  // (which blocks Google Fonts and Google Sign-In iframes) is intentionally not enabled.
+  // Keep Google OAuth popups working while isolating the browsing context.
+  // Pyodide runs in a same-origin Web Worker without SharedArrayBuffer, so COEP/CORP
+  // restrictions (which interfere with external CDNs, Google Fonts, and Google Sign-In) are omitted.
   app.use((_req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     next();
   });
 
